@@ -2,8 +2,10 @@ package obs_storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -17,14 +19,41 @@ import (
 // 存储在对象 value 中的分隔符
 const valueSeparator = "\x00"
 
-// isPreconditionError 检查是否为对象存储前置条件失败错误
+// isPreconditionError 检查是否为对象存储前置条件失败错误。
+//
+// OBS 走 S3 兼容客户端，因此先用 minio 的类型化错误（HTTP 412/409 + ErrorCode）判定；
+// 修复前靠字符串匹配，其中宽泛的 "Condition"（大写 C 也命中 "ConditionalWrite" 之类）
+// 会把真实故障翻译成 ErrVersionMiss 让上层无限重试，故障被掩盖。
 func isPreconditionError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.StatusCode == http.StatusPreconditionFailed ||
+			resp.StatusCode == http.StatusConflict ||
+			resp.Code == "PreconditionFailed" || resp.Code == "Conflict"
+	}
 	errStr := err.Error()
 	return strings.Contains(errStr, "PreconditionFailed") ||
 		strings.Contains(errStr, "412") ||
-		strings.Contains(errStr, "pre-condition") ||
-		strings.Contains(errStr, "Condition") ||
-		strings.Contains(errStr, "409")
+		strings.Contains(errStr, "pre-condition")
+}
+
+// isNotFoundError 检查是否为"对象不存在"。
+// 修复前匹配裸 "404"：网关/代理返回的 404 页面会被当成"记录不存在"，
+// 上层据此认为锁是空的并去抢占，破坏互斥性。
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var resp minio.ErrorResponse
+	if errors.As(err, &resp) {
+		return resp.StatusCode == http.StatusNotFound ||
+			resp.Code == "NoSuchKey" || resp.Code == "NoSuchBucket"
+	}
+	errStr := err.Error()
+	return strings.Contains(errStr, "NoSuchKey") || strings.Contains(errStr, "does not exist")
 }
 
 // OBSStorage 基于华为云 OBS 的存储引擎实现
@@ -160,8 +189,7 @@ func (x *OBSStorage) UpdateWithVersion(ctx context.Context, lockId string, expec
 	// 取当前对象和 ETag
 	obj, err := x.client.GetObject(ctx, x.options.BucketName, key, minio.GetObjectOptions{})
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "NoSuchKey") || strings.Contains(errStr, "404") || strings.Contains(errStr, "does not exist") {
+		if isNotFoundError(err) {
 			// 记录不存在返回 ErrVersionMiss（可重试），对齐 S3 基类/memory 已修口径。
 			return storage_lock.ErrVersionMiss
 		}
@@ -174,7 +202,7 @@ func (x *OBSStorage) UpdateWithVersion(ctx context.Context, lockId string, expec
 	}
 	stat, err := obj.Stat()
 	if err != nil {
-		if strings.Contains(err.Error(), "NoSuchKey") || strings.Contains(err.Error(), "404") {
+		if isNotFoundError(err) {
 			return storage_lock.ErrVersionMiss
 		}
 		return err
@@ -212,8 +240,7 @@ func (x *OBSStorage) DeleteWithVersion(ctx context.Context, lockId string, expec
 	// 取当前对象
 	obj, err := x.client.GetObject(ctx, x.options.BucketName, key, minio.GetObjectOptions{})
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "NoSuchKey") || strings.Contains(errStr, "404") || strings.Contains(errStr, "does not exist") {
+		if isNotFoundError(err) {
 			return storage_lock.ErrLockNotFound
 		}
 		return err
@@ -242,8 +269,7 @@ func (x *OBSStorage) Get(ctx context.Context, lockId string) (string, error) {
 	key := x.objectKey(lockId)
 	obj, err := x.client.GetObject(ctx, x.options.BucketName, key, minio.GetObjectOptions{})
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "NoSuchKey") || strings.Contains(errStr, "404") || strings.Contains(errStr, "does not exist") {
+		if isNotFoundError(err) {
 			return "", storage_lock.ErrLockNotFound
 		}
 		return "", err
@@ -251,8 +277,7 @@ func (x *OBSStorage) Get(ctx context.Context, lockId string) (string, error) {
 	defer obj.Close()
 	data, err := io.ReadAll(obj)
 	if err != nil {
-		errStr := err.Error()
-		if strings.Contains(errStr, "NoSuchKey") || strings.Contains(errStr, "404") || strings.Contains(errStr, "does not exist") {
+		if isNotFoundError(err) {
 			return "", storage_lock.ErrLockNotFound
 		}
 		return "", err
